@@ -1,6 +1,6 @@
 const $ = id=>document.getElementById(id);
 const key='studio-in-fiore-v1';
-const initial={exams:[],busy:[],hours:[120,120,120,120,120,120,120],sessions:[],run:null};
+const initial={exams:[],busy:[],dailyMinutes:null,weekdayMinutes:null,sessions:[],run:null};
 let s=JSON.parse(localStorage.getItem(key)||'null')||initial;
 let tab='today', selectedExam='', agendaDay=dateKey(), statPeriod='week';
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -26,7 +26,16 @@ function updateClock(){
  $('stop').disabled=!run;
  $('timerExam').disabled=!!run;
 }
+let batches = [];
+let batchIndex = new Map();
+let firstIncomplete = -1;
+function updateBatches(){
+ batches=studyBatches(s.exams);
+ batchIndex=new Map(batches.flatMap((batch,index)=>batch.map(({t})=>[t.id,index])));
+ firstIncomplete=batches.findIndex(batch=>batch.some(({t})=>!t.done));
+}
 function render(){
+ updateBatches();
  const today=dateKey();
  document.querySelectorAll('nav button').forEach(b=>b.setAttribute('aria-current',b.dataset.tab===tab?'page':'false'));
  $('todayLabel').textContent=format(today,{weekday:'long',day:'numeric',month:'long'});
@@ -34,33 +43,57 @@ function render(){
  $('motivation').textContent=complete ? `${complete} ${complete===1?'attività completata':'attività completate'}. Continua così!`:'Ogni lezione è un passo verso l’esame.';
  const timerExam=s.run?.exam??$('timerExam').value;
  $('timerExam').innerHTML='<option value="">Studio libero</option>'+examOptions(timerExam);
- $('screen').innerHTML=({today:agenda,exams,busy,stats})[tab]();
+ $('screen').innerHTML=(s.dailyMinutes===null&&tab!=='busy'?dailyHours():'' )+({today:agenda,exams,busy,stats})[tab]();
  updateClock();
 }
+function prerequisiteMessage(task){
+ const index=batchIndex.get(task.id);
+ if(firstIncomplete<0||index<=firstIncomplete)return '';
+ if(firstIncomplete===0)return 'completa tutte le mappe';
+ const phase=batches[firstIncomplete][0].i;
+ const remaining=batches[firstIncomplete].find(({t})=>!t.done);
+ const subject=remaining.l.title.match(/^(.+?)\s+\d+$/u)?.[1]??remaining.e.name;
+ return phases[phase].toLowerCase()+' da completare per '+subject;
+}
 function taskRow({e,l,t,i}, move=true){
- const blocked=i>0&&!l.tasks[i-1].done;
- return `<div class="task"><div class="row spread"><label><input type="checkbox" data-task="${t.id}" ${t.done?'checked':''} ${blocked?'disabled':''}><span><strong>${esc(l.title)}</strong><br><small>${esc(e.name)} · ${phases[i]} · ${e.minutes[i]} min${blocked?' · prima completa il passaggio precedente':''}</small></span></label>${move&&!t.done?`<details><summary>Sposta</summary><form data-form="move" data-id="${t.id}" class="row"><input aria-label="Nuova data" type="date" name="day" required min="${dateKey()}" max="${shift(e.day,-1)}" value="${t.day>=dateKey()?t.day:''}"><button>Salva</button></form></details>`:''}</div></div>`;
+ const blocked=!t.done&&prerequisiteMessage(t);
+ return `<div class="task"><div class="row spread"><label><input type="checkbox" data-task="${t.id}" ${t.done?'checked':''} ${blocked?'disabled':''}><span><strong>${esc(l.title)}</strong><br><small>${esc(e.name)} · ${phases[i]} · ${e.minutes[i]} min${blocked?' · '+esc(blocked):''}</small></span></label>${move&&!t.done?`<details><summary>Sposta</summary><form data-form="move" data-id="${t.id}" class="row"><input aria-label="Nuova data" type="date" name="day" required min="${dateKey()}" max="${shift(e.day,-1)}" value="${t.day>=dateKey()?t.day:''}"><button>Salva</button></form></details>`:''}</div></div>`;
 }
 function agenda(){
  const today=dateKey();
- const items=all(), list=items.filter(x=>x.t.day===agendaDay).sort((a,b)=>a.i-b.i);
- const pending=items.filter(x=>!x.t.done&&(!x.t.day||x.t.day<today)).sort((a,b)=>a.i-b.i);
- const work=list.reduce((n,x)=>n+x.e.minutes[x.i],0);
+ const items=batches.flat();
+ const monday=shift(agendaDay,-((new Date(agendaDay+'T12:00:00').getDay()+6)%7));
+ const week=Array.from({length:7},(_,i)=>shift(monday,i));
+ const byDay=new Map(week.map(day=>[day,items.filter(x=>x.t.day===day)]));
+ const pending=items.filter(x=>!x.t.done&&(!x.t.day||x.t.day<today));
+ const unscheduled=pending.filter(x=>!x.t.day).length;
  const upcoming=s.exams.filter(e=>e.day>=today).sort((a,b)=>a.day.localeCompare(b.day))[0];
+ const total=week.reduce((n,day)=>n+byDay.get(day).reduce((sum,x)=>sum+x.e.minutes[x.i],0),0);
  return `<div class="sectionHead"><h2>Agenda</h2><button class="primary" data-action="plan">Ricalcola il piano</button></div>
- <div class="grid"><article class="card"><div class="row spread"><h3>${agendaDay===today?'Oggi':format(agendaDay)}</h3><input aria-label="Giorno da visualizzare" id="agendaDay" type="date" value="${agendaDay}"></div>
- <p class="muted">${work} min in agenda · ${capacity(s,agendaDay)} min disponibili</p>
- ${list.length?list.map(x=>taskRow(x)).join(''):'<p>Nessuna attività pianificata per questo giorno.</p>'}
+ <div class="stack"><article class="card"><div class="row spread"><h3>Settimana dal ${format(monday)} al ${format(week[6])}</h3><div class="buttons"><button data-week="-7">Precedente</button><button data-day="${today}">Oggi</button><button data-week="7">Successiva</button></div></div>
+ <p class="muted">${total} min in agenda nella settimana</p>
+ <div class="row" aria-label="Giorni della settimana">${week.map(day=>`<button data-day="${day}" class="${day===today?'primary':day===agendaDay?'secondary':''}" aria-pressed="${day===agendaDay}" ${day===today?'aria-current="date"':''}>${format(day,{weekday:'short',day:'numeric'})}${day===today?' · Oggi':''}<br><small>${byDay.get(day).length} attività</small></button>`).join('')}</div>
+ </article>
+ <div class="grid"><article class="card"><div class="row spread"><h3>Attività della settimana</h3><input aria-label="Giorno da visualizzare" id="agendaDay" type="date" value="${agendaDay}"></div>
+ ${week.map(day=>{
+   const list=byDay.get(day);
+   const work=list.reduce((n,x)=>n+x.e.minutes[x.i],0);
+   const free=capacity(s,day);
+   return `<details class="task" ${day===agendaDay?'open':''}><summary>${day===today?'Oggi · ':''}${format(day,{weekday:'long',day:'numeric',month:'short'})} · ${list.length} attività · ${work} min</summary>
+   <p class="muted">${free} min disponibili · ${list.filter(x=>x.i>0).length}/${repeatLimit} ripetizioni</p>
+   ${work>free?`<p><strong>Le attività di questo giorno superano di ${work-free} min la disponibilità impostata.</strong></p>`:''}
+   ${list.length?list.map(x=>taskRow(x)).join(''):'<p>Nessuna attività pianificata per questo giorno.</p>'}</details>`;
+ }).join('')}
  ${!s.exams.length?'<button data-tab="exams" class="secondary">Aggiungi il primo esame</button>':''}</article>
  <div class="stack"><article class="card"><h3>Prossimo esame</h3>${upcoming?`<p><strong>${esc(upcoming.name)}</strong> · ${format(upcoming.day,{day:'numeric',month:'long',year:'numeric'})}</p>${progress(upcoming)}`:'<p>Inserisci la data del tuo prossimo esame per pianificare lo studio.</p>'}</article>
- <article class="card"><h3>Da riorganizzare <span class="pill">${pending.length}</span></h3>${pending.length?`<div class="scroll">${pending.map(x=>taskRow(x)).join('')}</div>`:'<p>Le attività arretrate o senza data compariranno qui.</p>'}</article></div></div>`;
+ <article class="card"><h3>Da riorganizzare <span class="pill">${pending.length}</span></h3>${unscheduled?`<p><strong>${unscheduled} attività senza spazio prima dell’esame.</strong> Controlla la disponibilità e le durate. Il piano prevede al massimo ${repeatLimit} ripetizioni al giorno.</p>`:''}${pending.length?`<div class="scroll">${pending.map(x=>taskRow(x)).join('')}</div>`:'<p>Le attività arretrate o senza data compariranno qui.</p>'}</article></div></div></div>`;
 }
 function examFields(e={}){
  return `<div class="fields"><label>Nome esame<input name="name" required placeholder="Es. Immunologia" value="${esc(e.name)}"></label><label>Data esame<input type="date" name="day" required value="${e.day||''}"></label></div>
  <div class="fields">${phases.map((p,i)=>`<label>${p} (min)<input name="m${i}" type="number" min="5" max="720" required value="${e.minutes?.[i]??[45,25,20][i]}"></label>`).join('')}</div>`;
 }
-function lessonRow(l){
- return `<div class="lesson"><strong>${esc(l.title)}</strong><div class="steps">${l.tasks.map((t,i)=>`<label><input type="checkbox" data-task="${t.id}" ${t.done?'checked':''} ${i&&!l.tasks[i-1].done?'disabled':''}>${phases[i]}</label>`).join('')}</div>${l.tasks.every(t=>t.done)?'<span class="pill done">Completata</span>':''}<details><summary>Modifica lezione</summary><form data-form="rename" data-id="${l.id}" class="row"><input aria-label="Titolo lezione" name="title" value="${esc(l.title)}" required><button>Salva</button><button type="button" data-action="deleteLesson" data-id="${l.id}">Elimina</button></form></details></div>`;
+function lessonRow(e,l){
+ return `<div class="lesson"><strong>${esc(l.title)}</strong><div class="steps">${l.tasks.map((t,i)=>`<label><input type="checkbox" data-task="${t.id}" ${t.done?'checked':''} ${!t.done&&prerequisiteMessage(t)?'disabled':''}>${phases[i]}</label>`).join('')}</div>${l.tasks.every(t=>t.done)?'<span class="pill done">Completata</span>':''}<details><summary>Modifica lezione</summary><form data-form="rename" data-id="${l.id}" class="row"><input aria-label="Titolo lezione" name="title" value="${esc(l.title)}" required><button>Salva</button><button type="button" data-action="deleteLesson" data-id="${l.id}">Elimina</button></form></details></div>`;
 }
 function exams(){
  const e=s.exams.find(x=>x.id===selectedExam)||s.exams[0];
@@ -69,12 +102,23 @@ function exams(){
  ${e?`<div class="sectionHead"><div><h2>${esc(e.name)}</h2><p class="muted">${format(e.day,{day:'numeric',month:'long',year:'numeric'})}</p></div></div><article class="card">${progress(e)}
  <details><summary>Modifica esame</summary><form data-form="exam" data-id="${e.id}" class="stack">${examFields(e)}<div class="row"><button>Salva modifiche</button><button type="button" data-action="deleteExam" data-id="${e.id}">Elimina esame</button></div></form></details>
  <details><summary>Aggiungi lezioni</summary><form data-form="lessons" data-id="${e.id}" class="fields"><label>Una lezione per riga<textarea name="lessons" required rows="3"></textarea></label><button class="primary">Aggiungi</button></form></details></article>
- <div class="sectionHead"><button data-action="plan" class="secondary">Ricalcola il piano</button></div><div class="grid">${[false,true].map(mapped=>{const list=e.lessons.filter(l=>l.tasks[0].done===mapped);return `<article class="card"><h3>${mapped?'Lezioni mappate':'Ancora da mappare'} <span class="pill">${list.length}</span></h3>${list.length?list.map(lessonRow).join(''):'<p>Nessuna lezione in questa lista.</p>'}</article>`;}).join('')}</div>`:''}`;
+ <div class="sectionHead"><button data-action="plan" class="secondary">Ricalcola il piano</button></div><div class="grid">${[false,true].map(mapped=>{const list=e.lessons.filter(l=>l.tasks[0].done===mapped);return `<article class="card"><h3>${mapped?'Lezioni mappate':'Ancora da mappare'} <span class="pill">${list.length}</span></h3>${list.length?list.map(l=>lessonRow(e,l)).join(''):'<p>Nessuna lezione in questa lista.</p>'}</article>`;}).join('')}</div>`:''}`;
+}
+function dailyHours(){
+ const minutes=s.dailyMinutes;
+ return `<article class="card"><h3>Quante ore vuoi studiare in media al giorno?</h3>
+ <p class="muted">L’agenda userà la tua risposta come limite per ogni giorno. Puoi cambiare il limite in Impegni.</p>
+ <form data-form="dailyHours" class="fields">
+ <label>Ore<input type="number" name="hours" min="0" max="23" step="1" required placeholder="Es. 3" value="${minutes===null?'':Math.floor(minutes/60)}"></label>
+ <label>Minuti<input type="number" name="minutes" min="0" max="59" step="1" value="${minutes===null?0:minutes%60}"></label>
+ <button class="primary">Salva e ricalcola</button></form></article>`;
 }
 function busy(){
- return `<div class="sectionHead"><h2>Impegni</h2></div><div class="grid"><article class="card"><h3>Tempo di partenza</h3><p class="muted">Imposta i minuti che puoi dedicare allo studio ogni giorno. Gli impegni inseriti vengono sottratti da questo totale.</p>
- <form data-form="hours" class="stack"><div class="fields">${[1,2,3,4,5,6,0].map((i,n)=>`<label>${['Lunedì','Martedì','Mercoledì','Giovedì','Venerdì','Sabato','Domenica'][n]}<input type="number" name="h${i}" min="0" max="1440" required value="${s.hours[i]}"></label>`).join('')}</div><div><button class="primary">Salva disponibilità</button></div></form></article>
- <article class="card"><h3>Aggiungi un impegno</h3><form data-form="busy" class="stack"><div class="fields"><label>Nome<input name="name" placeholder="Lezione, bus o tirocinio" required></label><label>Data di inizio<input type="date" name="day" required value="${dateKey()}"></label><label>Dalle<input type="time" name="start" required></label><label>Alle<input type="time" name="end" required></label></div><label class="row"><input type="checkbox" name="weekly"> Ripeti ogni settimana</label><div><button class="primary">Aggiungi impegno</button></div></form></article></div>
+ const weekdays=[1,2,3,4,5,6,0];
+ return `<div class="sectionHead"><h2>Impegni</h2></div><div class="stack">${dailyHours()}<div class="grid">
+ <article class="card"><h3>Disponibilità per giorno</h3><p class="muted">I minuti dei tuoi impegni vengono sottratti dalla disponibilità di partenza. Lascia vuoto per usare le ore scelte sopra, oppure inserisci 0 per tenere il giorno libero dallo studio.</p>
+ <form data-form="weekdays" class="stack"><div class="fields">${weekdays.map((i,n)=>`<label>${['Lunedì','Martedì','Mercoledì','Giovedì','Venerdì','Sabato','Domenica'][n]} (min)<input type="number" name="h${i}" min="0" max="1440" placeholder="Predefinito" value="${s.weekdayMinutes?.[i]??''}"></label>`).join('')}</div><div><button class="primary">Salva disponibilità</button></div></form></article>
+ <article class="card"><h3>Aggiungi un impegno</h3><form data-form="busy" class="stack"><div class="fields"><label>Nome<input name="name" placeholder="Lezione, bus o tirocinio" required></label><label>Data di inizio<input type="date" name="day" required value="${dateKey()}"></label><label>Dalle<input type="time" name="start" required></label><label>Alle<input type="time" name="end" required></label></div><label class="row"><input type="checkbox" name="weekly"> Ripeti ogni settimana</label><div><button class="primary">Aggiungi impegno</button></div></form></article></div></div>
  <div class="sectionHead"><h3>Impegni inseriti</h3><button data-action="plan" class="secondary">Ricalcola il piano</button></div><article class="card">${s.busy.length?[...s.busy].sort((a,b)=>a.day.localeCompare(b.day)).map(b=>`<div class="task row spread"><span><strong>${esc(b.name)}</strong><br><small>${format(b.day)} · ${time(b.start)}–${time(b.end)}${b.weekly?' · ogni settimana':''}</small></span><button data-action="deleteBusy" data-id="${b.id}">Rimuovi</button></div>`).join(''):'<p>Nessun impegno inserito.</p>'}</article>`;
 }
 function stats(){
@@ -96,13 +140,16 @@ function addLessons(exam,raw){
 }
 function refresh(message=''){notice(message);save();render();}
 function placeSingle(entry,day){
- const {e,l,t,i}=entry;
+ const {e,t,i}=entry;
  if(day<dateKey()||day>=e.day)return 'Scegli un giorno da oggi fino al giorno prima dell’esame.';
- const before=l.tasks.slice(0,i).find(x=>!x.done&&(!x.day||x.day<dateKey()||x.day>day));
- if(before)return 'Pianifica prima i passaggi precedenti.';
- const after=l.tasks.slice(i+1).find(x=>!x.done&&x.day&&x.day<day);
+ const index=batchIndex.get(t.id);
+ const before=batches.slice(0,index).flat().some(({t})=>!t.done&&(!t.day||t.day<dateKey()||t.day>day));
+ if(before)return 'Pianifica prima tutte le attività del gruppo precedente.';
+ const after=batches.slice(index+1).flat().some(({t})=>!t.done&&t.day&&t.day<day);
  if(after)return 'Sposta prima le ripetizioni successive o ricalcola il piano.';
- const used=all().filter(x=>x.t!==t&&x.t.day===day).reduce((n,x)=>n+x.e.minutes[x.i],0);
+ const destination=all().filter(x=>x.t!==t&&x.t.day===day);
+ if(i>0&&destination.filter(x=>x.i>0).length>=repeatLimit)return 'Quel giorno contiene già cinque ripetizioni.';
+ const used=destination.reduce((n,x)=>n+x.e.minutes[x.i],0);
  if(used+e.minutes[i]>capacity(s,day))return 'Quel giorno non ha abbastanza minuti liberi.';
  t.day=day;
  return '';
@@ -111,18 +158,20 @@ document.addEventListener('click',event=>{
  const button=event.target.closest('button');
  if(!button)return;
  if(button.dataset.tab){tab=button.dataset.tab;notice();render();return;}
+ if(button.dataset.day){agendaDay=button.dataset.day;render();return;}
+ if(button.dataset.week){agendaDay=shift(agendaDay,Number(button.dataset.week));render();return;}
  const {action,id}=button.dataset;
  if(action==='plan'){
    const missed=plan(s,dateKey());
    refresh(missed?`Piano aggiornato. ${missed} attività restano senza spazio prima dell’esame.`:'Piano aggiornato in base alla disponibilità e alle date degli esami.');
  }
- if(action==='deleteBusy'){s.busy=s.busy.filter(b=>b.id!==id);refresh('Impegno rimosso. Puoi ricalcolare il piano.');}
+ if(action==='deleteBusy'){s.busy=s.busy.filter(b=>b.id!==id);plan(s,dateKey());refresh('Impegno rimosso e piano aggiornato.');}
  if(action==='deleteExam'&&confirm('Eliminare questo esame e le sue lezioni?')){
-   s.exams=s.exams.filter(e=>e.id!==id);selectedExam='';refresh('Esame eliminato.');
+   s.exams=s.exams.filter(e=>e.id!==id);selectedExam='';plan(s,dateKey());refresh('Esame eliminato.');
  }
  if(action==='deleteLesson'&&confirm('Eliminare questa lezione e i suoi progressi?')){
    for(const e of s.exams)e.lessons=e.lessons.filter(l=>l.id!==id);
-   refresh('Lezione eliminata.');
+   plan(s,dateKey());refresh('Lezione eliminata.');
  }
 });
 document.addEventListener('change',event=>{
@@ -133,11 +182,13 @@ document.addEventListener('change',event=>{
  if(!el.dataset.task)return;
  const {l,t,i}=all().find(x=>x.t.id===el.dataset.task);
  if(el.checked){
-   if(i&&!l.tasks[i-1].done)return;
+   const blocked=prerequisiteMessage(t);
+   if(blocked){el.checked=false;return notice('Prima: '+blocked+'.');}
    t.done=true;t.day=dateKey();
  }else{
    if(l.tasks.slice(i+1).some(x=>x.done)&&!confirm('Vuoi riaprire anche i passaggi completati dopo questo?')){el.checked=true;return;}
    for(const x of l.tasks.slice(i))if(x.done){x.done=false;x.day='';}
+   plan(s,dateKey());
  }
  refresh(el.checked?`${phases[i]} completata per “${l.title}”.`:'Attività riaperta.');
 });
@@ -167,16 +218,24 @@ document.addEventListener('submit',event=>{
    const title=f.get('title').trim();
    if(!title)return notice('Inserisci il titolo della lezione.');
    s.exams.flatMap(e=>e.lessons).find(l=>l.id===id).title=title;
+   plan(s,dateKey());
    return refresh('Titolo salvato.');
  }
- case 'hours':
-   s.hours=s.hours.map((_,i)=>Number(f.get('h'+i)));
-   return refresh('Disponibilità salvata. Puoi ricalcolare il piano.');
+ case 'dailyHours': {
+   s.dailyMinutes=Number(f.get('hours'))*60+Number(f.get('minutes'));
+   const missed=plan(s,dateKey());
+   return refresh(missed?`Limite salvato. ${missed} attività restano senza spazio prima dell’esame.`:'Limite salvato e piano aggiornato.');
+ }
+ case 'weekdays':
+   s.weekdayMinutes=Array.from({length:7},(_,i)=>f.get('h'+i)===''?null:Number(f.get('h'+i)));
+   plan(s,dateKey());
+   return refresh('Disponibilità salvata e piano aggiornato.');
  case 'busy':{
    const start=minutes(f.get('start')),end=minutes(f.get('end')),name=f.get('name').trim();
    if(!name||end<=start)return notice('Inserisci un nome e un’ora di fine successiva a quella di inizio.');
    s.busy.push({id:uid(),name,day:f.get('day'),start,end,weekly:f.has('weekly')});
-   return refresh('Impegno salvato. Puoi ricalcolare il piano.');
+   plan(s,dateKey());
+   return refresh('Impegno salvato e piano aggiornato.');
  }
  case 'move':{
    const error=placeSingle(all().find(x=>x.t.id===id),f.get('day'));
@@ -209,5 +268,16 @@ $('stop').addEventListener('click',()=>{
  save();render();
 });
 setInterval(updateClock,500);
+if((s.planVersion??0)<3){
+ s.dailyMinutes=s.dailyMinutes??null;
+ s.weekdayMinutes=s.weekdayMinutes??s.hours?.map(value=>value===120?null:value)??null;
+ delete s.hours;
+ s.planVersion=3;
+}
+if(s.planVersion!==4){
+ plan(s,dateKey());
+ s.planVersion=4;
+ save();
+}
 if(s.run)$('timerStatus').textContent=s.run.start===null?'In pausa':'Timer in corso';
 render();

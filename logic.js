@@ -7,35 +7,84 @@ function shift(day, count) {
   d.setDate(d.getDate()+count);
   return dateKey(d);
 }
-function capacity(s,day) {
+function occupied(s,day) {
   const weekday = new Date(day+'T12:00:00').getDay();
   const slots = s.busy.filter(b => b.day===day || (b.weekly && b.day<=day && new Date(b.day+'T12:00:00').getDay()===weekday))
     .map(b=>[b.start,b.end]).sort((a,b)=>a[0]-b[0]);
   let used=0, end=0;
   for(const [a,b] of slots){used+=Math.max(0,b-Math.max(a,end));end=Math.max(end,b);}
-  return Math.max(0,s.hours[weekday]-used);
+  return used;
 }
-function plan(s,today) {
-  const load={};
-  let unplaced=0;
-  for(const exam of s.exams) for(const lesson of exam.lessons){
-    lesson.tasks.forEach((task,phase)=>{if(task.done&&task.day>=today)load[task.day]=(load[task.day]||0)+exam.minutes[phase];});
-  }
-  for(const exam of [...s.exams].sort((a,b)=>a.day.localeCompare(b.day))) {
-    for(const lesson of exam.lessons) for(const task of lesson.tasks) if(!task.done) task.day='';
-    for(let phase=0;phase<3;phase++) for(const lesson of exam.lessons){
-      const task=lesson.tasks[phase], before=lesson.tasks[phase-1];
-      if(task.done)continue;
-      if(before && !before.done && !before.day){unplaced++;continue;}
-      let day=before && before.day>today && !before.done ? before.day : today;
-      while(day<exam.day && (load[day]||0)+exam.minutes[phase]>capacity(s,day)) day=shift(day,1);
-      if(day>=exam.day){unplaced++;continue;}
-      task.day=day;
-      load[day]=(load[day]||0)+exam.minutes[phase];
+function capacity(s,day) {
+  const weekday = new Date(day+'T12:00:00').getDay();
+  const limits = s.weekdayMinutes ?? s.hours;
+  const start = limits?.[weekday] ?? s.dailyMinutes ?? 120;
+  return Math.min(s.dailyMinutes ?? start, Math.max(0,start-occupied(s,day)));
+}
+const repeatLimit = 5;
+
+function studyBatches(exams) {
+  const subjects = [];
+  const maps = [];
+  for (const e of [...exams].sort((a,b) => a.day.localeCompare(b.day))) {
+    const bySubject = new Map();
+    for (const l of e.lessons) {
+      const subject = l.title.match(/^(.+?)\s+\d+$/u)?.[1] ?? e.name;
+      if (!bySubject.has(subject)) bySubject.set(subject, []);
+      bySubject.get(subject).push({e,l});
+      maps.push({e,l,t:l.tasks[0],i:0});
     }
+    subjects.push(...bySubject.values());
+  }
+  return [maps, ...[1,2].flatMap(i => subjects.map(group =>
+    group.map(({e,l}) => ({e,l,t:l.tasks[i],i}))
+  ))];
+}
+
+function plan(s, today) {
+  const days = new Map();
+  const available = day => {
+    if (!days.has(day)) days.set(day, capacity(s,day));
+    return days.get(day);
+  };
+  const load = {};
+  const repeats = {};
+  let unplaced = 0;
+  for (const exam of s.exams) for (const lesson of exam.lessons) {
+    lesson.tasks.forEach((task, phase) => {
+      if (!task.done) task.day = '';
+      if (!task.done || task.day < today) return;
+      load[task.day] = (load[task.day] || 0) + exam.minutes[phase];
+      if (phase > 0) repeats[task.day] = (repeats[task.day] || 0) + 1;
+    });
+  }
+  let earliest = today;
+  let previousBatchFits = true;
+  for (const batch of studyBatches(s.exams)) {
+    let last = earliest;
+    let batchFits = previousBatchFits;
+    for (const {e,t,i} of batch) {
+      if (t.done) continue;
+      let day = earliest;
+      const fits = d => (load[d] || 0) + e.minutes[i] <= available(d)
+        && (i === 0 || (repeats[d] || 0) < repeatLimit);
+      if (previousBatchFits) while (day < e.day && !fits(day)) day = shift(day, 1);
+      if (!previousBatchFits || day >= e.day) {
+        unplaced++;
+        batchFits = false;
+        continue;
+      }
+      t.day = day;
+      if (day > last) last = day;
+      load[day] = (load[day] || 0) + e.minutes[i];
+      if (i > 0) repeats[day] = (repeats[day] || 0) + 1;
+    }
+    earliest = last;
+    previousBatchFits = batchFits;
   }
   return unplaced;
 }
+
 function timeByDay(sessions) {
   const totals={};
   for(const session of sessions) for(const [start,end] of session.parts){
@@ -50,4 +99,4 @@ function timeByDay(sessions) {
   }
   return totals;
 }
-if(typeof module!=='undefined')module.exports={dateKey,shift,capacity,plan,timeByDay};
+if(typeof module!=='undefined')module.exports={dateKey,shift,capacity,plan,timeByDay,studyBatches};
